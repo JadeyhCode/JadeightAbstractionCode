@@ -15,6 +15,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,8 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +45,34 @@ namespace jadeight {
 // ============================================================================
 // 助记名表只有一份：isa.hpp 的 opName（这里原本抄了一份，改指令集时两边容易漂）
 inline bool mnemonicToOp(const std::string& s, uint8_t& op) {
+    // 先查一次建好的哈希表（原来每行都要线性扫 68 个名字）
+    static const std::unordered_map<std::string_view, uint8_t> table = [] {
+        std::unordered_map<std::string_view, uint8_t> m;
+        static const uint8_t known[] = {
+            OP_TRAP, OP_NOP, OP_HALT, OP_JMP, OP_BRANCH, OP_CALL, OP_CALL_IND, OP_RET, OP_JMP_IND,
+            OP_TRY_BEGIN, OP_THROW, OP_TRY_END,
+            OP_STACK_INIT, OP_SCOPE_PUSH, OP_SCOPE_POP, OP_STACK_MOVE, OP_STACK_ALLOC,
+            OP_LOAD, OP_STORE, OP_LEA, OP_NEW_HEAP, OP_DEL_HEAP, OP_NEW_ARRAY, OP_FREE_ARRAY,
+            OP_MEMCPY, OP_GET_ADDRS, OP_MOVI, OP_MOV, OP_PUSH_REG, OP_POP_REG, OP_PUSH_IMM,
+            OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_NEG, OP_SHL, OP_SHR, OP_AND, OP_OR,
+            OP_XOR, OP_NOT, OP_CMP, OP_SQRT, OP_LOG, OP_CVT, OP_COUT, OP_GET_SYSTEM,
+            OP_EXTERN_CALL, OP_DL_REG, OP_DL_CALL, OP_JIT_SUBMIT,
+            OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_ATOMIC_XCHG, OP_ATOMIC_CAS, OP_ATOMIC_ADD,
+            OP_FUNC_ADDR, OP_THREAD_SPAWN, OP_THREAD_JOIN, OP_THREAD_EXIT, OP_THREAD_SELF,
+            OP_THREAD_YIELD, OP_PROC_SPAWN, OP_PROC_WAIT, OP_PROC_EXIT, OP_PROC_SELF, OP_PROC_SHARE,
+            OP_JIT_COMPILE, OP_CALL_NATIVE,
+        };
+        for (uint8_t k : known) m[opName(k)] = k;
+        return m;
+    }();
+    auto it = table.find(std::string_view(s));
+    if (it == table.end()) return false;
+    op = it->second;
+    return true;
+}
+
+// 旧实现（线性扫名字表），保留作对照：mnemonicToOpLinear
+inline bool mnemonicToOpLinear(const std::string& s, uint8_t& op) {
     if (s.empty()) return false;
     static const uint8_t known[] = {
         OP_TRAP, OP_NOP, OP_HALT, OP_JMP, OP_BRANCH, OP_CALL, OP_CALL_IND, OP_RET, OP_JMP_IND,
@@ -55,6 +86,7 @@ inline bool mnemonicToOp(const std::string& s, uint8_t& op) {
         OP_FUNC_ADDR, OP_THREAD_SPAWN, OP_THREAD_JOIN, OP_THREAD_EXIT, OP_THREAD_SELF,
         OP_THREAD_YIELD, OP_PROC_SPAWN, OP_PROC_WAIT, OP_PROC_EXIT, OP_PROC_SELF, OP_PROC_SHARE,
         OP_JIT_COMPILE, OP_CALL_NATIVE,
+        OP_TRY_BEGIN, OP_THROW, OP_TRY_END,
     };
     for (uint8_t k : known)
         if (s == opName(k)) { op = k; return true; }
@@ -117,7 +149,9 @@ struct AsmLine {
     std::string directive;  // ".FUNC" 等（含点）；可空
     std::string mnemonic;   // 可空
     std::vector<std::string> args;
-    std::string raw;
+    // 原文只用于报错/详细输出：指回源文本即可（text 在 assembleModule 期间一直存活），
+    // 每行省一次 std::string 分配（这是 tokenize 阶段最大的一块开销）。
+    std::string_view raw;
 };
 
 inline void asmSplitTokens(const std::string& s, std::vector<std::string>& out) {
@@ -131,47 +165,62 @@ inline void asmSplitTokens(const std::string& s, std::vector<std::string>& out) 
 }
 
 inline std::vector<AsmLine> parseAsmLines(const std::string& text) {
+    // 单次扫描：不要再走 istringstream + substr 链（那是汇编阶段的主要开销）。
     std::vector<AsmLine> out;
-    std::istringstream is(text);
-    std::string raw;
-    while (std::getline(is, raw)) {
-        std::string line = raw;
-        const size_t sc = line.find(';');
-        if (sc != std::string::npos) line = line.substr(0, sc);
-        const size_t sl = line.find("//");
-        if (sl != std::string::npos) line = line.substr(0, sl);
-        const size_t b = line.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) continue;
-        const size_t e = line.find_last_not_of(" \t\r\n");
-        line = line.substr(b, e - b + 1);
+    out.reserve(text.size() / 20 + 16);
+    const size_t n = text.size();
+    std::vector<std::string> toks;
+    for (size_t pos = 0; pos <= n;) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = n;
+        // 注释：';' 或 '//'，取更早出现者
+        size_t end = eol;
+        for (size_t i = pos; i < eol; ++i) {
+            if (text[i] == ';') { end = i; break; }
+            if (text[i] == '/' && i + 1 < eol && text[i + 1] == '/') { end = i; break; }
+        }
+        size_t b = pos, e = end;
+        while (b < e && (text[b] == ' ' || text[b] == '\t' || text[b] == '\r')) ++b;
+        while (e > b && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r')) --e;
+        pos = eol + 1;
+        if (b >= e) { if (eol == n) break; continue; }
 
+        std::string_view line(text.data() + b, e - b);
         AsmLine L;
         L.raw = line;
+
+        // 标签：形如 name:（冒号前只允许字母数字 _ .，且不以数字开头）
         const size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            const std::string head = line.substr(0, colon);
-            bool looksLabel = !head.empty();
-            if (looksLabel && (isdigit(static_cast<unsigned char>(head[0])))) looksLabel = false;
+        if (colon != std::string_view::npos) {
+            const std::string_view head = line.substr(0, colon);
+            bool looksLabel = !head.empty() && !isdigit(static_cast<unsigned char>(head[0]));
             for (char ch : head)
                 if (!(isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '.')) { looksLabel = false; break; }
             if (looksLabel) {
-                L.label = head;
-                line = line.substr(colon + 1);
-                const size_t b2 = line.find_first_not_of(" \t");
-                line = (b2 == std::string::npos) ? "" : line.substr(b2);
+                L.label.assign(head);
+                line.remove_prefix(colon + 1);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
             }
         }
         if (!line.empty()) {
-            std::vector<std::string> toks;
-            asmSplitTokens(line, toks);
+            toks.clear();
+            toks.reserve(6);
+            size_t s0 = 0;
+            for (size_t i = 0; i <= line.size(); ++i) {
+                const char ch = (i == line.size()) ? ' ' : line[i];
+                if (ch == ' ' || ch == '\t' || ch == ',') {
+                    if (i > s0) toks.emplace_back(line.substr(s0, i - s0));
+                    s0 = i + 1;
+                }
+            }
             if (!toks.empty()) {
-                if (toks[0][0] == '.') L.directive = toks[0];
-                else L.mnemonic = toks[0];
-                L.args.assign(toks.begin() + 1, toks.end());
+                if (toks[0][0] == '.') L.directive = std::move(toks[0]);
+                else L.mnemonic = std::move(toks[0]);
+                L.args.assign(std::make_move_iterator(toks.begin() + 1), std::make_move_iterator(toks.end()));
             }
         }
         if (L.label.empty() && L.directive.empty() && L.mnemonic.empty()) continue;
-        out.push_back(L);
+        out.push_back(std::move(L));
     }
     return out;
 }
@@ -206,15 +255,23 @@ public:
         img.funcs.clear();
         img.code.clear();
 
+        const bool prof = std::getenv("J8C_PROFILE") != nullptr;
+        auto p0 = std::chrono::steady_clock::now();
         const std::vector<AsmLine> lines = parseAsmLines(asmText);
+        if (prof) {
+            auto p1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[jasm]   tokenize    %6lld us  (%zu 行)\n",
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(p1 - p0).count()),
+                         lines.size());
+        }
 
         struct Pending { uint32_t at; int funcIdx; std::string name; bool isFunc; };
         std::vector<Pending> pending;
-        std::vector<std::map<std::string, uint32_t>> labels;
+        std::vector<std::unordered_map<std::string, uint32_t>> labels;
 
         struct FuncDef { std::string name; uint32_t start = 0, argSize = 0, retSize = 0; };
         std::vector<FuncDef> defs;
-        std::map<std::string, int> funcIndex;
+        std::unordered_map<std::string, int> funcIndex;
         int cur = -1;
         uint32_t argsLegacy = 0, retsLegacy = 0;
         bool haveEntryNum = false;
@@ -292,7 +349,8 @@ public:
             emitU8(op);
 
             auto argErr = [&](const char* what) {
-                error = std::string("指令缺少/非法操作数: ") + L.mnemonic + " 需要 " + what + "  (" + L.raw + ")";
+                error = std::string("指令缺少/非法操作数: ") + L.mnemonic + " 需要 " + what +
+                        "  (" + std::string(L.raw) + ")";
                 return false;
             };
             uint8_t td = 0, r = 0, sub = 0;
@@ -302,9 +360,16 @@ public:
                 case OP_TRAP: case OP_NOP: case OP_HALT: case OP_RET: case OP_JMP_IND:
                 case OP_SCOPE_PUSH: case OP_SCOPE_POP: case OP_GET_ADDRS: case OP_GET_SYSTEM:
                 case OP_THREAD_EXIT: case OP_THREAD_YIELD: case OP_PROC_EXIT:
+                case OP_TRY_END:
                     break;
 
-                case OP_JMP: case OP_BRANCH: {
+                case OP_TRY_BEGIN: case OP_JMP: case OP_BRANCH: {
+                    if (L.args.size() < 1) return argErr("label");
+                    if (parseU64(L.args[0], v)) emitU32(static_cast<uint32_t>(v));
+                    else { pending.push_back({static_cast<uint32_t>(img.code.size()), fidx, L.args[0], false}); emitU32(0); }
+                    break;
+                }
+                case OP_THROW: {
                     if (L.args.size() < 1) return argErr("label");
                     if (parseU64(L.args[0], v)) emitU32(static_cast<uint32_t>(v));
                     else { pending.push_back({static_cast<uint32_t>(img.code.size()), fidx, L.args[0], false}); emitU32(0); }
@@ -480,7 +545,8 @@ public:
                     return false;
             }
             if (verbose) {
-                std::fprintf(stderr, "  [%04u] %s (%u 字节)\n", before, L.raw.c_str(),
+                std::fprintf(stderr, "  [%04u] %.*s (%u 字节)\n", before,
+                             static_cast<int>(L.raw.size()), L.raw.data(),
                              static_cast<unsigned>(img.code.size() - before));
             }
         }
@@ -644,7 +710,7 @@ private:
                  : s == CMP_NE ? "NE" : s == CMP_GT ? "GT" : "GE";
         };
         switch (op) {
-            case OP_JMP: case OP_BRANCH:
+            case OP_JMP: case OP_BRANCH: case OP_TRY_BEGIN: case OP_THROW:
                 if (!guarded(4)) return at + 1;
                 jump = true; target = rdU32(p);
                 os << " L" << target; return at + 5;
