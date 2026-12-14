@@ -217,6 +217,19 @@ inline std::vector<AsmLine> parseAsmLines(const std::string& text) {
                 if (toks[0][0] == '.') L.directive = std::move(toks[0]);
                 else L.mnemonic = std::move(toks[0]);
                 L.args.assign(std::make_move_iterator(toks.begin() + 1), std::make_move_iterator(toks.end()));
+                if (L.directive == ".FUNC") {
+                    // 函数名可含泛型逗号（如 first<i32,u32>）：.FUNC 行只按空白切分
+                    L.args.clear();
+                    size_t p0 = line.find_first_of(" \t");
+                    while (p0 != std::string_view::npos && p0 < line.size()) {
+                        while (p0 < line.size() && (line[p0] == ' ' || line[p0] == '\t')) ++p0;
+                        if (p0 >= line.size()) break;
+                        size_t p1 = p0;
+                        while (p1 < line.size() && line[p1] != ' ' && line[p1] != '\t') ++p1;
+                        L.args.emplace_back(line.substr(p0, p1 - p0));
+                        p0 = p1;
+                    }
+                }
             }
         }
         if (L.label.empty() && L.directive.empty() && L.mnemonic.empty()) continue;
