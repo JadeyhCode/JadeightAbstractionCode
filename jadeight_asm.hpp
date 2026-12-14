@@ -705,6 +705,8 @@ private:
         auto guard = [&](uint32_t need) { return at + 1 + need <= end; };
         auto guarded = [&](uint32_t need) { if (!guard(need)) { exact = false; return false; } return true; };
         auto typed = [&](uint8_t td) { if (!tdRoundTrips(td)) exact = false; };
+        // 寄存器编号必须 0..15；数据区里随机字节解出更大的「寄存器」时退化成 .BYTE
+        auto regv = [&](uint8_t r) -> unsigned { if (r > 15) exact = false; return unsigned(r); };
         auto cmpName = [](uint8_t s) {
             return s == CMP_LT ? "LT" : s == CMP_LE ? "LE" : s == CMP_EQ ? "EQ"
                  : s == CMP_NE ? "NE" : s == CMP_GT ? "GT" : "GE";
@@ -726,10 +728,10 @@ private:
                 os << " " << rdU32(p) << ", " << rdU32(p + 4) << ", " << rdU32(p + 8); return at + 13;
             case OP_CALL_NATIVE:
                 if (!guarded(9)) return at + 1;
-                os << " R" << unsigned(p[0]) << ", " << rdU32(p + 1) << ", " << rdU32(p + 5); return at + 10;
+                os << " R" << regv(p[0]) << ", " << rdU32(p + 1) << ", " << rdU32(p + 5); return at + 10;
             case OP_CALL_IND:
                 if (!guarded(9)) return at + 1;
-                os << " R" << unsigned(p[0]) << ", " << rdU32(p + 1) << ", " << rdU32(p + 5); return at + 10;
+                os << " R" << regv(p[0]) << ", " << rdU32(p + 1) << ", " << rdU32(p + 5); return at + 10;
             case OP_PROC_WAIT:
                 if (!guarded(8)) return at + 1;
                 os << " " << rdU32(p) << ", " << rdU32(p + 4); return at + 9;
@@ -754,14 +756,14 @@ private:
             case OP_ATOMIC_CAS: case OP_ATOMIC_ADD:
                 if (!guarded(7)) return at + 1;
                 typed(p[0]);
-                os << " " << tdName(p[0]) << " R" << unsigned(p[1]) << ", " << unsigned(p[2]) << ", " << rdU32(p + 3);
+                os << " " << tdName(p[0]) << " R" << regv(p[1]) << ", " << unsigned(p[2]) << ", " << rdU32(p + 3);
                 return at + 8;
             case OP_MOVI: {
                 if (!guarded(2)) return at + 1;
                 const uint8_t td = p[0], r = p[1], w = tdBytes(td);
                 if (!guarded(2u + w)) return at + 1;
                 typed(td);
-                os << " " << tdName(td) << " R" << unsigned(r) << ", " << asmLoadRaw(p + 2, w);
+                os << " " << tdName(td) << " R" << regv(r) << ", " << asmLoadRaw(p + 2, w);
                 return at + 3 + w;
             }
             case OP_PUSH_IMM: {
@@ -774,11 +776,11 @@ private:
             }
             case OP_MOV:
                 if (!guarded(2)) return at + 1;
-                os << " R" << unsigned(p[0]) << ", R" << unsigned(p[1]); return at + 3;
+                os << " R" << regv(p[0]) << ", R" << regv(p[1]); return at + 3;
             case OP_PUSH_REG: case OP_POP_REG:
                 if (!guarded(2)) return at + 1;
                 typed(p[0]);
-                os << " " << tdName(p[0]) << " R" << unsigned(p[1]); return at + 3;
+                os << " " << tdName(p[0]) << " R" << regv(p[1]); return at + 3;
             case OP_CMP:
                 if (!guarded(2)) return at + 1;
                 if (p[0] > CMP_GE) exact = false;   // cmpName 会把越界值一律写成 GE
